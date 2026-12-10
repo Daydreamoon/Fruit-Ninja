@@ -53,7 +53,8 @@ TELEPORT_BLOCK_S = 1.5  # ...and is not re-acquired until this long after the dr
 _DEBUG_HANDS = os.environ.get("AIRFRUIT_DEBUG_HANDS", "").lower() in ("1", "true", "yes", "on")
 CAMERA_W, CAMERA_H = 1280, 720
 FIRST_FRAME_TIMEOUT_S = 1.5  # give a backend this long to deliver its first frame
-DUP_FRAME_DIFF = 0.5  # 1/8-sampled mean |AB diff| below this = the same frame again
+DUP_FRAME_DIFF = 0.02  # 1/8-sampled mean |AB diff| below this = literally the same frame
+MIN_ACCEPT_GAP = 0.025  # s — a real new frame cannot arrive faster than this
 
 
 class VisionThread(QThread):
@@ -333,6 +334,7 @@ class VisionThread(QThread):
         synth = np.zeros((CAMERA_H, CAMERA_W, 3), dtype=np.uint8)
         infer_ms = 0.0
         prev_small: np.ndarray | None = None
+        last_accept_t = 0.0
 
         while not self._stop.is_set():
             t0 = time.perf_counter()
@@ -352,17 +354,26 @@ class VisionThread(QThread):
                 frame_bgr = cv2.flip(frame_bgr, 1)  # mirror: player view
                 # The MSMF reader hands back the newest frame *immediately* when
                 # the previous one was still queued, so this camera (16.6 fps in
-                # a dim room) reaches the model ~30x/s with every other frame
-                # identical. Publishing those duplicates would report a fake
+                # a dim room) can reach the model ~30x/s with every other frame
+                # the same one. Publishing those repeats would report a fake
                 # 30 Hz, and BladeTrail's two-sample velocity would alternate
-                # between 0 and 2x -- the reticle visibly stutters. Recognise
-                # the repeat and wait for the next genuinely new frame.
-                small = frame_bgr[::8, ::8]
-                if prev_small is not None:
-                    if float(np.abs(small.astype(np.int16) - prev_small).mean()) < DUP_FRAME_DIFF:
-                        frame_i += 1
-                        continue
-                prev_small = small.astype(np.int16)
+                # between 0 and 2x -- the reticle visibly stutters. Reject them
+                # two ways: a real frame cannot arrive twice within 25 ms, and
+                # a decoded repeat is bit-identical. (A still scene is NOT a
+                # repeat: noise keeps consecutive real frames apart, and the
+                # time gap already covers the 62 ms camera interval.)
+                t_read = time.perf_counter()
+                gap = t_read - last_accept_t
+                small = frame_bgr[::8, ::8].astype(np.int16)
+                identical = (
+                    prev_small is not None
+                    and float(np.abs(small - prev_small).mean()) < DUP_FRAME_DIFF
+                )
+                if gap < MIN_ACCEPT_GAP or identical:
+                    frame_i += 1
+                    continue
+                last_accept_t = t_read
+                prev_small = small
 
             try:
                 rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
