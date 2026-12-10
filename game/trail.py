@@ -26,7 +26,9 @@ MAX_POINTS = 48  # hard cap; 0.25 s @30 Hz ≈ 8, cap is pure safety
 # next render tick. Instead of showing the hand where it *was*, the tip is
 # pushed forward by that measured lag, so the reticle and the blade sit where
 # the hand is now. Over-guessing is worse than under-guessing, hence the caps.
-PREDICT_LEAD = 0.06  # s, typical capture→publish lag of the vision thread
+PREDICT_LEAD_FRAC = 0.55  # lead ≈ this fraction of the measured sample interval
+PREDICT_LEAD_BASE = 0.02  # s, plus a fixed floor for the pipeline itself
+PREDICT_LEAD_MAX = 0.10  # s, cap: guessing further than this overshoots badly
 PREDICT_MAX_AHEAD = 0.28  # s, never extrapolate further than this
 PREDICT_MAX_SPEED = 6000.0  # px/s, rejects landmark teleport pairs
 
@@ -58,7 +60,9 @@ class BladeTrail:
         """Blade position the player means *now*, not where the sample says.
 
         Linear velocity from the last two samples, pushed ahead by the sample
-        age plus PREDICT_LEAD, capped so a stopped hand never drifts away.
+        age plus a lead proportional to the sample interval (a 17 Hz camera
+        needs a longer lead than a 30 Hz one), capped so a stopped hand never
+        drifts away.
         """
         if self._last is None:
             return None
@@ -66,8 +70,14 @@ class BladeTrail:
         vx, vy = self._velocity()
         if vx == 0.0 and vy == 0.0:
             return lx, ly
-        ahead = min(max(now - lt, 0.0) + PREDICT_LEAD, PREDICT_MAX_AHEAD)
+        ahead = min(max(now - lt, 0.0) + self._lead(), PREDICT_MAX_AHEAD)
         return lx + vx * ahead, ly + vy * ahead
+
+    def _lead(self) -> float:
+        if self._last is None or self._prev is None:
+            return PREDICT_LEAD_BASE
+        dt = self._last[2] - self._prev[2]
+        return max(PREDICT_LEAD_BASE, min(PREDICT_LEAD_MAX, PREDICT_LEAD_FRAC * dt + PREDICT_LEAD_BASE))
 
     def _velocity(self) -> tuple[float, float]:
         if self._last is None or self._prev is None:
