@@ -32,7 +32,7 @@
 
 **最简单：双击 `run.bat`**（自动挑对解释器，后面可以跟同样的参数，如 `run.bat --selftest 30`）。
 
-> 🎥 **摄像头默认用 index 1（外接 USB 摄像头）**，因为本机内置摄像头对着桌面、拍不到人。要用内置的：`run.bat --camera 0`（`run.bat` 里先塞了默认参数，命令行上再写一次 `--camera` 会覆盖它）。
+> 🎥 **摄像头默认用 index 1（外接 USB 摄像头）**，因为本机内置摄像头（index 0）对着桌面、拍不到人。`run.bat` 和 `python main.py` 的默认值都是 1；要用内置的：`run.bat --camera 0`（命令行上再写一次 `--camera` 会覆盖默认值）。
 
 > ⚠️ **不要用 `python main.py`**。Anaconda base（`D:\Anaconda2`）里自带的旧版 `msvcp140.dll`（14.4x）就躺在 `python.exe` 旁边，Windows 优先加载它，而 Qt 6.12 需要 14.5x，于是 PySide6 报 `DLL load failed while importing QtCore: 找不到指定的程序`；何况 base 是 Python 3.13，mediapipe 根本没有 cp313 轮子。`main.py` 现在会先探测依赖，用错解释器时直接打印原因和正确命令（退出码 3），不再甩一堆 traceback。
 

@@ -24,13 +24,19 @@ def _last_value(args: list[str], flag: str) -> str | None:
 
 
 def _camera_index(args: list[str]) -> int:
+    """Which camera to open.
+
+    Default 1 (the external USB camera): index 0 on this laptop is the built-in
+    one, which points at the desk and can never see the player. Pass
+    `--camera 0` to force the built-in camera anyway.
+    """
     raw = _last_value(args, "--camera")
     if raw is not None:
         try:
             return int(raw)
         except ValueError:
             pass
-    return 0
+    return 1
 
 
 def _value(args: list[str], flag: str) -> str | None:
