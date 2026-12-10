@@ -147,10 +147,13 @@ def main() -> int:
             # (status "stopped", empty rate window) even when vision ran fine.
             vis = win.vision_shared.snapshot()
             s = win.summary()
-            blades, _preview, status, infer_ms, vis_hz, samples, _pub_t = vis
+            blades, status = vis.blades, vis.status
             print(f"SELFTEST seconds={s['seconds']:.1f} ticks={s['ticks']} paints={s['paints']}")
             print(f"SELFTEST avg tick fps={s['avg_tick_fps']:.1f} avg paint fps={s['avg_paint_fps']:.1f}")
-            print(f"SELFTEST vision status={status} hz={vis_hz} samples={samples} infer_ms={infer_ms:.1f}")
+            print(
+                f"SELFTEST vision status={status} hz={vis.hz} samples={vis.total}"
+                f" infer_ms={vis.infer_ms:.1f} hands={len(vis.hands)}"
+            )
             if live_camera:
                 # two different things, and confusing them made a "one blade"
                 # build look broken: the camera may hand us two hands, while the
@@ -182,7 +185,7 @@ def main() -> int:
                 # now dropped instead of counted).
                 ok = (
                     s["avg_paint_fps"] >= 55.0
-                    and vis_hz >= 12
+                    and vis.hz >= 12
                     and status == "ok"
                     and g["spawned"] >= spawn_needed
                 )
@@ -190,7 +193,7 @@ def main() -> int:
             else:
                 ok = (
                     s["avg_paint_fps"] >= 55.0
-                    and vis_hz >= 20
+                    and vis.hz >= 20
                     and s["trail_points"] >= 3
                     and g["spawned"] >= spawn_needed
                     and g["sliced"] >= 1

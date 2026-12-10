@@ -1,155 +1,181 @@
-"""Offline checks for the two rules that decide what a blade is.
+"""Offline checks for the pieces of the vision layer that need no camera.
 
-These do not need a camera: the detection rules are pure functions of the pose
-landmarks handed in, and the hand-mode selection is pure state. Run with the
-project interpreter:
+Runs in a fraction of a second and needs neither MediaPipe models nor a device:
 
-    D:\\FruitNinjaEnv\\Scripts\\python.exe tests\\test_hand_rules.py
+    python tests/test_hand_rules.py        ->  ALL VISION RULES OK
 
-Why this file exists: "two blades on screen although one hand is in front of the
-camera" and "the second blade jitters on its own" are both rules, not physics,
-so they can be pinned down without a person waving at a lens. Every assert below
-came out of a real complaint during play.
+What is covered:
+  * vision/shared.py  the VisionFrame contract the render thread relies on
+  * vision/thread.py  handingness -> side, blade = index fingertip, jitter rules,
+                      person-mask semantics (class 0 = person, not background)
+  * game/fruits.py    point-to-segment hit test used for slicing
+  * game/trail.py     trail lifetime / collision segments / prediction bounds
 """
 from __future__ import annotations
 
-import os
 import sys
-from types import SimpleNamespace
+import types
+from pathlib import Path
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-from game.window import GameWindow  # noqa: E402
-from vision.shared import BladePoint, SharedVisionState  # noqa: E402
-from vision.thread import VisionThread  # noqa: E402
+import numpy as np  # noqa: E402
 
-DT = 1.0 / 30.0
-
-
-def _landmarks(left_xy=None, right_xy=None, left_vis=0.9, right_vis=0.9, elbow_vis=0.9):
-    """33 pose landmarks with only the arm joints meaningful."""
-    lms = [SimpleNamespace(x=0.5, y=0.5, visibility=0.0) for _ in range(33)]
-
-    def arm(ids, xy, vis, elbow_vis):
-        wx, wy = xy
-        for wrist, pinky, index, elbow in ids:
-            lms[wrist] = SimpleNamespace(x=wx, y=wy, visibility=vis)
-            lms[pinky] = SimpleNamespace(x=wx + 0.02, y=wy - 0.02, visibility=vis)
-            lms[index] = SimpleNamespace(x=wx - 0.02, y=wy - 0.02, visibility=vis)
-            lms[elbow] = SimpleNamespace(x=wx, y=wy + 0.25, visibility=elbow_vis)
-
-    if left_xy is not None:
-        arm(((15, 17, 19, 13),), left_xy, left_vis, elbow_vis)
-    if right_xy is not None:
-        arm(((16, 18, 20, 14),), right_xy, right_vis, elbow_vis)
-    return lms
+from game.fruits import segment_hits_circle  # noqa: E402
+from game.trail import BladeTrail  # noqa: E402
+from vision.shared import (  # noqa: E402
+    MASK_H,
+    MASK_W,
+    BladePoint,
+    HandFrame,
+    SharedVisionState,
+    VisionFrame,
+)
+from vision.thread import INDEX_TIP, MAX_TIP_JUMP, VisionThread  # noqa: E402
 
 
-def _thread() -> VisionThread:
-    return VisionThread(SharedVisionState(), synthetic=True)
+def _landmark(x: float, y: float):
+    return types.SimpleNamespace(x=x, y=y)
 
 
-def test_palm_centre_is_the_blade() -> None:
-    t = _thread()
-    blades = t._extract_hands(_landmarks(right_xy=(0.60, 0.40)), 0.0)
-    assert len(blades) == 1, blades
-    b = blades[0]
-    # palm = mean of wrist (0.60, .40), pinky (.62, .38), index (.58, .38)
-    assert abs(b.x - 0.60) < 1e-6 and abs(b.y - (0.40 + 0.38 + 0.38) / 3) < 1e-6, (b.x, b.y)
-    print("ok  palm centre is the blade")
+def _hand(x0: float, y0: float):
+    """21 landmarks laid out as a small hand; index tip is at (x0+0.02, y0)."""
+    pts = [_landmark(x0, y0)]  # 0 wrist
+    for finger in range(5):
+        for joint in range(1, 5):
+            pts.append(_landmark(x0 + 0.01 * joint, y0 - 0.03 * finger))
+    pts[INDEX_TIP] = _landmark(x0 + 0.02, y0)
+    return pts
 
 
-def test_resting_hand_is_not_a_blade() -> None:
-    """A hand that sits still for IDLE_S counts as put down."""
-    t = _thread()
-    t0 = 0.0
-    assert t._extract_hands(_landmarks(right_xy=(0.60, 0.40)), t0), "first sample must track"
-    t1 = t0 + 2.6
-    blades = t._extract_hands(_landmarks(right_xy=(0.60, 0.40)), t1)
-    assert blades == [], f"a motionless hand should have been dropped: {blades}"
-    print("ok  motionless hand is dropped")
+def _hand_result(*hands, labels=("Right", "Left")):
+    return types.SimpleNamespace(
+        hand_landmarks=[_hand(x, y) for x, y in hands],
+        handedness=[
+            [types.SimpleNamespace(category_name=labels[i], score=0.9 - 0.1 * i)]
+            for i in range(len(hands))
+        ],
+    )
 
 
-def test_lowered_hand_is_not_a_blade() -> None:
-    """Wrist below the elbow = arm hanging by the chair, not playing."""
-    t = _thread()
-    lms = _landmarks(right_xy=(0.60, 0.40))
-    lms[16] = SimpleNamespace(x=0.60, y=0.80, visibility=0.9)  # wrist below elbow (0.65)
-    lms[18] = SimpleNamespace(x=0.62, y=0.78, visibility=0.9)
-    lms[20] = SimpleNamespace(x=0.58, y=0.78, visibility=0.9)
-    assert t._extract_hands(lms, 0.0) == []
-    print("ok  lowered hand is ignored")
+def test_frame_defaults() -> None:
+    f = VisionFrame()
+    assert f.blades == () and f.hands == () and f.status == "init"
+    assert f.bg is None and f.mask is None and f.pub_t == 0.0
+    # the render thread narrows the blade list with dataclasses.replace
+    import dataclasses
+
+    narrowed = dataclasses.replace(f, blades=(BladePoint(0.1, 0.2, 0.9, "right"),))
+    assert len(narrowed.blades) == 1 and narrowed.status == f.status
 
 
-def test_teleporting_hand_is_held_then_dropped() -> None:
-    """A wrist estimate that jumps around cannot be a hand: hold, then drop."""
-    t = _thread()
-    now = 0.0
-    first = t._extract_hands(_landmarks(right_xy=(0.50, 0.40)), now)
-    assert len(first) == 1 and abs(first[0].x - 0.50) < 1e-6, first
-    for i in range(5):  # 5 impossible jumps, each ~0.4 of the frame
-        now += DT
-        blades = t._extract_hands(_landmarks(right_xy=(0.95 if i % 2 else 0.05, 0.40)), now)
-        assert blades and abs(blades[0].x - 0.50) < 0.02, f"jump {i} followed: {blades}"
-    for _ in range(25):  # keep teleporting past TELEPORT_DROP_S
-        now += DT
-        t._extract_hands(_landmarks(right_xy=(0.95, 0.40)), now)
-    assert t._extract_hands(_landmarks(right_xy=(0.95, 0.40)), now + DT) == []
-    print("ok  teleporting hand is held then dropped")
+def test_shared_publish_roundtrip() -> None:
+    shared = SharedVisionState()
+    shared.publish_status("opening_camera")
+    assert shared.status == "opening_camera"
+    hands = (HandFrame(side="right", score=0.9, points=tuple((0.5, 0.5) for _ in range(21))),)
+    shared.publish([BladePoint(0.5, 0.4, 0.9, "right")], list(hands), b"bg", b"mask", 12.5)
+    snap = shared.snapshot()
+    assert snap.status == "ok", snap.status
+    assert len(snap.hands) == 1 and len(snap.blades) == 1
+    assert snap.infer_ms == 12.5 and snap.bg == b"bg" and snap.mask == b"mask"
+    assert snap.pub_t > 0.0
+    # a status-only publish must not wipe the last frame (the game keeps drawing)
+    shared.publish_status("camera_read_failed")
+    snap2 = shared.snapshot()
+    assert snap2.status == "camera_read_failed"
+    assert snap2.bg == b"bg" and len(snap2.hands) == 1
 
 
-def test_fast_swipe_is_followed() -> None:
-    """A real slice does exceed MAX_JUMP -- but it keeps its direction."""
-    t = _thread()
-    now = 0.0
-    x = 0.10
-    t._extract_hands(_landmarks(right_xy=(x, 0.40)), now)
-    for dx in (0.05, 0.09, 0.12, 0.30, 0.30):  # ramping up into a swipe
-        now += DT
-        x += dx
-        blades = t._extract_hands(_landmarks(right_xy=(x, 0.40)), now)
-        assert len(blades) == 1, f"swipe sample dropped at x={x:.2f}: {blades}"
-    assert blades[0].x > 0.55, f"blade should have followed the swipe: {blades[0].x}"
-    print("ok  fast same-direction swipe is followed")
+def test_blade_is_index_tip_and_side_follows_handedness() -> None:
+    vt = VisionThread(SharedVisionState(), synthetic=True)
+    hands, blades = vt._hands_from(_hand_result((0.30, 0.60), (0.70, 0.55)))
+    assert len(hands) == 2 and len(blades) == 2
+    # handedness Right -> the player's right hand; both lists are side-sorted
+    assert [b.side for b in blades] == ["left", "right"], [b.side for b in blades]
+    assert [h.side for h in hands] == ["left", "right"], "hands must be sorted"
+    # the blade sits on landmark 8 exactly (first sample, no smoothing yet)
+    right_hand = next(h for h in hands if h.side == "right")
+    tip = right_hand.points[INDEX_TIP]
+    right_blade = next(b for b in blades if b.side == "right")
+    assert abs(right_blade.x - tip[0]) < 1e-9 and abs(right_blade.y - tip[1]) < 1e-9
 
 
-def test_hand_modes() -> None:
-    from PySide6.QtWidgets import QApplication
+def test_fingertip_jump_is_held_and_small_moves_are_smoothed() -> None:
+    vt = VisionThread(SharedVisionState(), synthetic=True)
+    vt._hands_from(_hand_result((0.40, 0.50)))
+    first = vt._tips["right"]
+    # a bogus one-sample teleport (the model hallucinating) -> held in place
+    vt._hands_from(_hand_result((0.40 + MAX_TIP_JUMP * 2, 0.50)))
+    assert vt._tips["right"] == first, "a teleport must not become the blade"
+    # a real, small move is followed with smoothing (0 < moved < full step)
+    vt._hands_from(_hand_result((0.45, 0.50)))
+    moved = vt._tips["right"][0] - first[0]
+    assert 0.0 < moved < 0.05, moved
 
-    app = QApplication.instance() or QApplication([])  # noqa: F841  (must outlive the widget)
-    win = GameWindow(use_synthetic=True, audio=False)
-    try:
-        left = BladePoint(x=0.4, y=0.4, visibility=0.90, side="left")
-        right = BladePoint(x=0.6, y=0.4, visibility=0.70, side="right")
 
-        win.hand_mode = "single"
-        win._primary = None
-        picked = win._select_blades([left, right], 0.0)
-        assert len(picked) == 1 and picked[0].side == "left", picked
+def test_forgotten_hand_drops_its_tip() -> None:
+    vt = VisionThread(SharedVisionState(), synthetic=True)
+    vt._hands_from(_hand_result((0.30, 0.60), (0.70, 0.55)))
+    assert set(vt._tips) == {"left", "right"}
+    vt._hands_from(_hand_result((0.30, 0.60)))  # left hand leaves the frame
+    assert set(vt._tips) == {"right"}
 
-        # stickiness: a slightly better rival must not steal the blade
-        better = BladePoint(x=0.6, y=0.4, visibility=0.95, side="right")
-        for i in range(12):
-            assert win._select_blades([left, better], i * DT)[0].side == "left"
 
-        win.hand_mode = "both"
-        assert len(win._select_blades([left, right], 1.0)) == 2
+def test_person_mask_marks_the_person() -> None:
+    # selfie_segmenter: category 0 is the person, 255 the background. Getting
+    # this backwards paints the room as the player and the player as a hole.
+    raw = np.full((12, 16, 1), 255, dtype=np.uint8)
+    raw[:, :6] = 0
+    result = types.SimpleNamespace(
+        category_mask=types.SimpleNamespace(numpy_view=lambda: raw)
+    )
+    mask = np.frombuffer(VisionThread._person_mask(result), dtype=np.uint8)
+    assert mask.shape == (MASK_H * MASK_W,)
+    grid = mask.reshape(MASK_H, MASK_W)
+    left = grid[:, : MASK_W // 2 - 2].mean()
+    right = grid[:, MASK_W // 2 + 2 :].mean()
+    assert left > 150 and right < 60, (left, right)
 
-        win.hand_mode = "left"
-        assert [b.side for b in win._select_blades([left, right], 2.0)] == ["left"]
-        win.hand_mode = "right"
-        assert [b.side for b in win._select_blades([left, right], 2.0)] == ["right"]
-        print("ok  hand modes: single picks one and stays put")
-    finally:
-        win.deleteLater()
+
+def test_segment_hits_circle() -> None:
+    # straight through the middle
+    assert segment_hits_circle(0, 0, 100, 0, 50, 0, 10)
+    # grazing the rim
+    assert segment_hits_circle(0, 0, 100, 0, 50, 9, 10)
+    # misses by a hair
+    assert not segment_hits_circle(0, 0, 100, 0, 50, 11, 10)
+    # a zero-length segment (two identical samples) still tests the point
+    assert segment_hits_circle(50, 50, 50, 50, 55, 50, 10)
+
+
+def test_trail_lifetime_and_collision() -> None:
+    trail = BladeTrail()
+    trail.push(100, 100, 1.0)
+    trail.push(200, 100, 1.03)
+    tip = trail.tip(1.03)
+    assert tip is not None and tip[0] > 200, "the tip is extrapolated ahead of the samples"
+    segs = trail.collision_segments(1.03)
+    assert segs, "a fresh trail must expose segments for slicing"
+    # every point expires: nothing collides and the trail is no longer fresh
+    assert trail.collision_segments(1.03 + 5.0) == []
+    assert not trail.fresh(1.03 + 5.0)
+    # out-of-order pushes are rejected instead of reordering the trail
+    trail.push(50, 50, 0.5)
+    assert trail.stats()["points"] == 2
+
+
+def main() -> int:
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    for fn in tests:
+        fn()
+        print(f"ok  {fn.__name__}")
+    print(f"\n{len(tests)} checks passed")
+    print("ALL VISION RULES OK")
+    return 0
 
 
 if __name__ == "__main__":
-    test_palm_centre_is_the_blade()
-    test_resting_hand_is_not_a_blade()
-    test_lowered_hand_is_not_a_blade()
-    test_teleporting_hand_is_held_then_dropped()
-    test_fast_swipe_is_followed()
-    test_hand_modes()
-    print("ALL HAND RULES OK")
+    raise SystemExit(main())

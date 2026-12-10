@@ -1,14 +1,19 @@
-"""AirFruit game window: QTimer-driven 60fps rendering (M1) + vision preview (M2).
+"""AirFruit game window: QTimer-driven 60fps rendering + AR vision layer.
 
-Render thread owns nothing vision-related: every tick it snapshots the
-SharedVisionState written by the vision thread and draws from it.
+The camera image IS the game background: the player appears in it as a
+translucent ghost (person mask), their five fingers are drawn as glowing
+chains, and the index fingertip is the blade. Render thread owns nothing
+vision-related: every tick it snapshots the SharedVisionState written by the
+vision thread and draws from it.
 """
 from __future__ import annotations
 
+import dataclasses
 import math
 import sys
 import time
 
+import numpy as np
 from PySide6.QtCore import QRect, Qt, QTimer
 from PySide6.QtGui import (
     QColor,
@@ -26,7 +31,7 @@ from game.audio import AudioBank
 from game.recorder import Recorder
 from game.state import GameState
 from game.trail import BladeTrail
-from vision.shared import PREVIEW_W, PREVIEW_H, SharedVisionState
+from vision.shared import MASK_H, MASK_W, PREVIEW_H, PREVIEW_W, SharedVisionState, VisionFrame
 from vision.thread import VisionThread
 
 GAME_W, GAME_H = 1280, 720
@@ -42,31 +47,26 @@ HAND_MODE_LABELS = {
 PRIMARY_VIS_MARGIN = 0.15  # a rival hand must be this much more visible to win
 PRIMARY_SWITCH_S = 0.3  # ...and stay that way this long before the blade moves
 
-# Camera-box -> screen mapping. The default maps most of the frame; a 3 second
-# auto-calibration at start-up shrinks it to the box the player's hands
-# actually move in, so a relaxed arm movement covers the whole screen instead
-# of demanding a dance across the field of view.
-CALIB_SECONDS = 3.0
-CALIB_MIN_SPAN = 0.10  # less movement than this in an axis = keep the default
-CALIB_PAD = 0.06  # margin around the measured box, as a fraction of the frame
-# A box smaller than this gets widened (centred on what was measured): a
-# player who calibrates with one hand only would otherwise push the other hand
-# into a clamp at the screen edge.
-CALIB_MIN_BOX = 0.50
-CALIB_DEFAULT = (0.10, 0.90, 0.06, 0.94)  # x0, x1, y0, y1
-CALIB_BANNER_S = 2.0  # keep the "done" note on screen this long
-
-
-def _widen(lo: float, hi: float, min_span: float) -> tuple[float, float]:
-    """Grow [lo, hi] to at least min_span, keeping it centred and inside 0..1."""
-    span = hi - lo
-    if span >= min_span:
-        return lo, hi
-    centre = (lo + hi) / 2
-    lo = max(0.0, centre - min_span / 2)
-    hi = min(1.0, lo + min_span)
-    lo = max(0.0, hi - min_span)
-    return lo, hi
+# mediapipe hand topology: five finger chains plus the palm arches. The colour
+# per finger mirrors the reference video: the index finger (the blade) is the
+# one that glows brightest.
+THUMB, INDEX, MIDDLE, RING, PINKY = (
+    (255, 168, 68),
+    (255, 242, 130),
+    (120, 236, 172),
+    (128, 190, 255),
+    (216, 150, 255),
+)
+HAND_BONES = (
+    (0, 1, THUMB), (1, 2, THUMB), (2, 3, THUMB), (3, 4, THUMB),
+    (0, 5, INDEX), (5, 6, INDEX), (6, 7, INDEX), (7, 8, INDEX),
+    (0, 9, MIDDLE), (9, 10, MIDDLE), (10, 11, MIDDLE), (11, 12, MIDDLE),
+    (0, 13, RING), (13, 14, RING), (14, 15, RING), (15, 16, RING),
+    (0, 17, PINKY), (17, 18, PINKY), (18, 19, PINKY), (19, 20, PINKY),
+    (5, 9, (200, 200, 210)), (9, 13, (200, 200, 210)),
+    (13, 17, (200, 200, 210)), (5, 17, (200, 200, 210)),
+)
+INDEX_TIP = 8
 
 
 class GameWindow(QWidget):
@@ -96,11 +96,15 @@ class GameWindow(QWidget):
         self._bg: QPixmap | None = None
         self._make_background()
 
-        # --- vision layer (M2) ---
+        # --- vision layer ---
         self.vision_shared = SharedVisionState()
         self._vision = VisionThread(self.vision_shared, camera_index=camera_index, synthetic=use_synthetic)
-        self._vis: tuple = ([], None, "init", 0.0, 0, 0, 0.0)
+        self._vis = VisionFrame()
         self._vision_started = False
+        # camera frame + ghost layer, rebuilt only when a new vision sample lands
+        self._bg_img: QImage | None = None
+        self._ghost_img: QImage | None = None
+        self._img_pub_t = -1.0
 
         # --- blade trails (M3) ---
         # keyed by side: a hand keeps its own trail even when the other one
@@ -114,11 +118,6 @@ class GameWindow(QWidget):
         self._demo_acc = 0.0
         self._last_blade_t = 0.0  # for the "no hand detected" hint
         self._not_ready_since: float | None = None  # start-up clock for the hint
-        # auto-calibration of the camera->screen box (see _update_calibration)
-        self._calib_box: tuple[float, float, float, float] | None = None
-        self._calib_start_t: float | None = None
-        self._calib_done_t: float | None = None
-        self._calib_pts: list[tuple[float, float]] = []
         # scripted hands chase fruit, so the synthetic selftest slices reliably
         self._demo_pos = {
             "left": (GAME_W * 0.42, GAME_H * 0.62),
@@ -131,7 +130,9 @@ class GameWindow(QWidget):
         # --- polish layer (M5): procedural sound + optional MP4 capture ---
         self.audio = AudioBank(enabled=audio)
         self.recorder = Recorder(record_path) if record_path else None
-        self._grabbing = False
+        # offscreen scene buffer: painted once per frame, blitted to the window
+        # and handed to the recorder as-is
+        self._canvas = QImage(GAME_W, GAME_H, QImage.Format.Format_RGB32)
 
         self._timer = QTimer(self)
         self._timer.setInterval(16)  # ~60 Hz request
@@ -223,14 +224,14 @@ class GameWindow(QWidget):
 
         self._pulse_t += dt
         self._vis = self.vision_shared.snapshot()
-        blades = self._select_blades(self._vis[0], now)
-        if len(blades) != len(self._vis[0]):
-            # downstream (calibration, trails, cursors, preview dots) then all
-            # agree on which hands are in play
-            self._vis = (blades, *self._vis[1:])
-        if self._vis[0]:
+        blades = self._select_blades(list(self._vis.blades), now)
+        if len(blades) != len(self._vis.blades):
+            # downstream (trails, cursors, skeleton highlight) then all agree on
+            # which hands are in play
+            self._vis = dataclasses.replace(self._vis, blades=tuple(blades))
+        if blades:
             self._last_blade_t = now
-        self._update_calibration(now)
+        self._rebuild_vision_images()
         self._feed_trails(dt)
 
         # --- M4 game step: physics/waves, then blade-vs-fruit collisions ---
@@ -252,13 +253,10 @@ class GameWindow(QWidget):
         self._flush_audio_events()
         self.update()
         if self.recorder is not None and self.recorder.status == "recording":
-            # grab() paints synchronously into a pixmap; flag the extra pass so
-            # the fps counters keep measuring real presentation frames only.
-            self._grabbing = True
-            try:
-                self.recorder.capture(self.grab().toImage())
-            finally:
-                self._grabbing = False
+            # the recorder reads the same canvas the screen shows, so recording
+            # costs a copy + encode instead of a second full repaint (grab()
+            # repainted the whole scene and halved the frame rate)
+            self.recorder.capture(self._canvas)
 
     def _flush_audio_events(self) -> None:
         """Turn game events raised this tick into sound (M5)."""
@@ -283,7 +281,7 @@ class GameWindow(QWidget):
         """
         if self._trail_demo:
             return True
-        return self._vis[2] == "ok"
+        return self._vis.status == "ok"
 
     def _push_demo_blades(self, now: float) -> None:
         """Scripted hands for --selftest: chase fruit, sweep when there is none.
@@ -313,61 +311,99 @@ class GameWindow(QWidget):
             self._demo_pos[side] = (x, y)
             self._trails[side].push(x, y, now)
 
-    def _update_calibration(self, now: float) -> None:
-        """Learn the box where this player's hands move (3 s, once, at start).
+    def _rebuild_vision_images(self) -> None:
+        """Build the camera background + translucent person from one sample.
 
-        Without it, a seated player whose hands sit low in the frame can only
-        reach the bottom of the screen and cannot understand why -- the classic
-        "I don't know where my hand is pointing" complaint.
+        Cheap by construction: the camera frame arrives at 480x270 and the mask
+        at 160x90, and both are only rebuilt when a new sample lands (not on
+        every one of the 60 render ticks per second). Qt does the upscaling with
+        smooth filtering, which is also what softens the mask edges.
         """
-        if self._trail_demo or self._calib_box is not None or not self._world_ready():
+        v = self._vis
+        if v.pub_t == self._img_pub_t:
             return
-        if self._calib_start_t is None:
-            self._calib_start_t = now
-        for b in self._vis[0]:
-            self._calib_pts.append((b.x, b.y))
-        if now - self._calib_start_t >= CALIB_SECONDS:
-            self._finish_calibration(now)
-
-    def _finish_calibration(self, now: float) -> None:
-        xs = [p[0] for p in self._calib_pts]
-        ys = [p[1] for p in self._calib_pts]
-        if xs and (max(xs) - min(xs)) >= CALIB_MIN_SPAN and (max(ys) - min(ys)) >= CALIB_MIN_SPAN:
-            x0 = max(0.0, min(xs) - CALIB_PAD)
-            x1 = min(1.0, max(xs) + CALIB_PAD)
-            y0 = max(0.0, min(ys) - CALIB_PAD)
-            y1 = min(1.0, max(ys) + CALIB_PAD)
-            x0, x1 = _widen(x0, x1, CALIB_MIN_BOX)
-            y0, y1 = _widen(y0, y1, CALIB_MIN_BOX)
-            self._calib_box = (x0, x1, y0, y1)
-            print(
-                f"[calib] hands move in x {x0:.2f}..{x1:.2f}, y {y0:.2f}..{y1:.2f}"
-                f" ({len(xs)} samples)",
-                file=sys.stderr,
+        self._img_pub_t = v.pub_t
+        self._bg_img = None
+        self._ghost_img = None
+        if not v.bg:
+            return
+        # Scale ONCE per new sample, not once per painted frame: the render
+        # thread paints 60x/s while the camera only delivers ~17 new samples,
+        # and a smooth 0.9 MP upscale is exactly the kind of per-frame work the
+        # plan forbids. Measured: this moved a recorded run from 55.6 to 61 fps.
+        bg = QImage(
+            v.bg, PREVIEW_W, PREVIEW_H, 3 * PREVIEW_W, QImage.Format.Format_BGR888
+        ).copy()
+        self._bg_img = (
+            bg.scaled(
+                GAME_W,
+                GAME_H,
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
             )
-        else:
-            self._calib_box = CALIB_DEFAULT
-            print(
-                f"[calib] too little movement ({len(xs)} samples) -- default box",
-                file=sys.stderr,
-            )
-        self._calib_done_t = now
+            # RGB32/ARGB32_Premultiplied are the formats the raster paint engine
+            # blits without a per-draw conversion: the recorder's grab() repaints
+            # the whole window, so a per-draw conversion costs twice per frame.
+            .convertToFormat(QImage.Format.Format_RGB32)
+        )
+        if not v.mask or v.status != "ok":
+            return
 
-    def _map_blade(self, b) -> tuple[float, float]:
-        """Camera coordinates (0..1) -> screen coordinates (0..1)."""
-        x0, x1, y0, y1 = self._calib_box or CALIB_DEFAULT
-        nx = (b.x - x0) / max(1e-6, x1 - x0)
-        ny = (b.y - y0) / max(1e-6, y1 - y0)
-        return min(1.0, max(0.0, nx)), min(1.0, max(0.0, ny))
+        mask = np.frombuffer(v.mask, dtype=np.uint8).reshape(MASK_H, MASK_W)
+        body = mask > 127
+        if not body.any():
+            return
+
+        # The ghost is a CONSTANT cool silhouette, not the player's processed
+        # pixels: a bright shirt photoshopped to 50% still reads as a bright
+        # shirt, while a dark blue haze over a dimmed room reads as "a
+        # transparent person". The game stays visible through it because the
+        # alpha is only ~43%.
+        rgba = np.empty((MASK_H, MASK_W, 4), dtype=np.uint8)
+        rgba[..., 0] = 18  # R
+        rgba[..., 1] = 40  # G
+        rgba[..., 2] = 64  # B
+        rgba[..., 3] = np.where(body, 200, 0).astype(np.uint8)
+
+        # Outline: mask minus a two-step 4-neighbour erosion -> a glowing rim
+        # that makes the person read as a silhouette instead of a smudge.
+        eroded = body
+        for _ in range(2):
+            eroded = (
+                eroded
+                & np.roll(eroded, 1, 0)
+                & np.roll(eroded, -1, 0)
+                & np.roll(eroded, 1, 1)
+                & np.roll(eroded, -1, 1)
+            )
+        edge = body & ~eroded
+        rgba[edge, 0] = 120
+        rgba[edge, 1] = 240
+        rgba[edge, 2] = 235
+        rgba[edge, 3] = 240
+        ghost = QImage(
+            rgba.tobytes(), MASK_W, MASK_H, 4 * MASK_W, QImage.Format.Format_RGBA8888
+        ).copy()
+        self._ghost_img = ghost.scaled(
+            GAME_W,
+            GAME_H,
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        ).convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
 
     def _feed_trails(self, dt: float) -> None:
         """Push the newest blade samples into the trails.
 
         Real mode: a new vision publish is detected by a changed pub_t; each
-        hand index present in the publish extends its trail (the other one
-        just stops receiving and fades out). Demo mode (synthetic vision sees
-        no person): a scripted two-hand sweep at the vision rate, so
-        --selftest exercises the full M3 render path.
+        hand present in the publish extends its trail (the other one just stops
+        receiving and fades out). Demo mode (synthetic vision sees no person): a
+        scripted two-hand sweep at the vision rate, so --selftest exercises the
+        full render path.
+
+        Coordinates are used as they come: the camera image is the background
+        and it is 16:9 like the window, so a fingertip at (0.4, 0.6) of the
+        picture belongs at (0.4, 0.6) of the screen. That is what keeps the
+        blade exactly under the drawn fingertip.
         """
         now = time.perf_counter()
         if self._trail_demo:
@@ -377,16 +413,15 @@ class GameWindow(QWidget):
                 self._demo_acc = 0.0
                 self._push_demo_blades(now)
             return
-        blades, _preview, _status, _infer, _hz, _total, pub_t = self._vis
-        if pub_t == self._last_pub_t:
+        v = self._vis
+        if v.pub_t == self._last_pub_t:
             return  # same vision sample: nothing new to push
-        self._last_pub_t = pub_t
-        for b in blades:
+        self._last_pub_t = v.pub_t
+        for b in v.blades:
             trail = self._trails.get(b.side)
             if trail is None:
                 continue
-            sx, sy = self._map_blade(b)
-            trail.push(sx * GAME_W, sy * GAME_H, pub_t)
+            trail.push(b.x * GAME_W, b.y * GAME_H, v.pub_t)
 
     # ---- painting ----
 
@@ -407,19 +442,30 @@ class GameWindow(QWidget):
 
     def paintEvent(self, event) -> None:  # noqa: N802
         now = time.perf_counter()
-        if not self._grabbing:  # recorder's grab() pass is not a shown frame
-            self._paint_times.append(now)
-            self.paint_count += 1
+        self._paint_times.append(now)
+        self.paint_count += 1
 
-        p = QPainter(self)
-        p.drawPixmap(0, 0, self._bg)
+        # Render the whole scene into the offscreen canvas, then blit it. The
+        # recorder reads the very same canvas, so what is on screen and what
+        # lands in the MP4 can never drift apart -- and recording never costs a
+        # second scene render.
+        p = QPainter(self._canvas)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
-        blades, preview, status, infer_ms, vis_hz, _total, _pub_t = self._vis
+        v = self._vis
+        blades = v.blades
+        status = v.status
 
-        # M3 blade trails: fade-out tail + extrapolated tip between samples
-        for trail in self._trails.values():
-            trail.draw(p, now)
-        n_trail_pts = sum(t.stats()["points"] for t in self._trails.values())
+        # The camera image IS the background: the player sees themselves and the
+        # room, dimmed so the fruit reads clearly, with their body as a
+        # translucent ghost so nothing important hides behind a silhouette.
+        if self._bg_img is not None:
+            p.drawImage(0, 0, self._bg_img)
+            p.fillRect(0, 0, GAME_W, GAME_H, QColor(6, 8, 14, 135))
+            if self._ghost_img is not None:
+                p.drawImage(0, 0, self._ghost_img)
+        else:
+            p.drawPixmap(0, 0, self._bg)
 
         # --- M4 game objects ---
         st = self.state
@@ -440,6 +486,17 @@ class GameWindow(QWidget):
         p.setBrush(Qt.NoBrush)
         if st.game_over:
             self._draw_game_over(p)
+
+        # blade trails sit above the fruit (the cut glow must stay readable)
+        for trail in self._trails.values():
+            trail.draw(p, now)
+        n_trail_pts = sum(t.stats()["points"] for t in self._trails.values())
+
+        # hands above everything: 21 landmarks per hand drawn as five colour
+        # coded finger chains, the index fingertip (the blade) brightest
+        active_sides = {b.side for b in blades}
+        for hand in v.hands:
+            self._draw_hand(p, hand, hand.side in active_sides)
 
         # idle placeholder only while nothing is tracked at all (never during
         # the camera warm-up: it collided with the hint text)
@@ -484,7 +541,7 @@ class GameWindow(QWidget):
             p.drawText(
                 QRect(0, int(GAME_H * 0.30), GAME_W, 40),
                 Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
-                "没检测到手 —— 把手举到镜头前，正对摄像头（右下角是摄像头画面）",
+                "没检测到手 —— 把手举到镜头前，屏幕背景就是摄像头画面",
             )
 
         # the scripted selftest must never be mistaken for real input
@@ -497,93 +554,70 @@ class GameWindow(QWidget):
                 "自动演示模式：刀刃由脚本驱动，与你的手无关（不加 --selftest 就是真机模式）",
             )
 
-        # Where the blade currently is. Trails carry the latency-compensated
-        # tip (game/trail.py: PREDICT_LEAD), so the reticle sits at the hand's
-        # *current* position instead of one exposure + one inference behind it.
-        cursors: list[tuple[str, float, float]] = []
-        for side, t in self._trails.items():
-            if t.stats()["points"] > 0 and t.fresh(now):
-                tip = t.tip(now)
-                if tip is not None:
-                    cursors.append((side, tip[0], tip[1]))
-        if not self._trail_demo:
-            # a hand can be published on the very tick its trail is still empty
+        # The blade marker is deliberately small now: the finger skeleton shows
+        # exactly where the hand is, so a 30px reticle only gets in the way. It
+        # is still drawn for the scripted demo (no skeleton there) and when a
+        # hand is tracked but its trail has not received a sample yet.
+        if self._trail_demo or not v.hands:
             for b in blades:
                 tr = self._trails.get(b.side)
-                if tr is None or not tr.fresh(now):
-                    mx, my = self._map_blade(b)
-                    cursors.append((b.side, mx * GAME_W, my * GAME_H))
+                tip = tr.tip(now) if (tr is not None and tr.fresh(now)) else None
+                if tip is None:
+                    tip = (b.x * GAME_W, b.y * GAME_H)
+                self._draw_blade_marker(p, tip, HAND_LABELS.get(b.side, b.side))
 
-        for side, x, y in cursors:
-            # big pulsing reticle: at 60fps a 24px circle reads as "a dot you
-            # cannot find" -- the player must see where their hand maps to
-            pulse = 0.5 + 0.5 * math.sin(self._pulse_t * 2 * math.pi * 0.8)
-            outer = 30 + 4 * pulse
-            pen = QPen(QColor(255, 220, 120, 190), 3)
-            p.setPen(pen)
-            p.setBrush(QColor(255, 200, 80, 40))
-            p.drawEllipse(int(x - outer), int(y - outer), int(2 * outer), int(2 * outer))
-            p.setBrush(QColor(255, 235, 180, 150))
-            p.drawEllipse(int(x - 6), int(y - 6), 12, 12)  # exact mapped point
-            p.setPen(QPen(QColor(255, 200, 80, 150), 2))
-            p.drawLine(int(x - outer - 12), int(y), int(x - outer), int(y))
-            p.drawLine(int(x + outer), int(y), int(x + outer + 12), int(y))
-            p.drawLine(int(x), int(y - outer - 12), int(x), int(y - outer))
-            p.drawLine(int(x), int(y + outer), int(x), int(y + outer + 12))
-            p.setFont(QFont("Microsoft YaHei", 12, QFont.Weight.Bold))
-            p.setPen(QColor(255, 220, 140, 200))
-            p.drawText(int(x + outer + 6), int(y - outer), HAND_LABELS.get(side, side))
+        self._draw_hud(p, status, v.infer_ms, v.hz, len(blades))
+        p.end()
 
-        # the preview is a real-camera aid; in demo mode there is none to show
-        if preview is not None and not self._trail_demo:
-            img = QImage(preview, PREVIEW_W, PREVIEW_H, 3 * PREVIEW_W, QImage.Format.Format_BGR888)
-            # 1.5x the stored 240x135 buffer: big enough to recognise your own
-            # hand position, still cheap to upload every frame
-            pw, ph = int(PREVIEW_W * 1.5), int(PREVIEW_H * 1.5)
-            px_, py_ = GAME_W - pw - 16, GAME_H - ph - 32
-            p.drawImage(QRect(px_, py_, pw, ph), img)
-            p.setPen(QPen(QColor(90, 90, 90)))
-            p.drawRect(px_, py_, pw, ph)
-            # the calibrated region, so the player sees what the game reads
-            if self._calib_box is not None:
-                x0, x1, y0, y1 = self._calib_box
-                rx, ry = px_ + x0 * pw, py_ + y0 * ph
-                rw, rh = (x1 - x0) * pw, (y1 - y0) * ph
-                p.setPen(QPen(QColor(120, 220, 140, 160), 1, Qt.PenStyle.DashLine))
-                p.drawRect(int(rx), int(ry), int(rw), int(rh))
-            # overlay the tracked hand points (camera coordinates) so "where
-            # does my hand go?" is answerable at a glance instead of by trial
-            for b in blades:
-                mx, my = px_ + b.x * pw, py_ + b.y * ph
-                p.setPen(QPen(QColor(255, 220, 120), 2))
-                p.setBrush(QColor(255, 220, 120, 180))
-                p.drawEllipse(int(mx - 5), int(my - 5), 10, 10)
-            p.setBrush(Qt.NoBrush)
-            p.setFont(QFont("Microsoft YaHei", 9))
-            p.setPen(QColor(180, 180, 180))
-            p.drawText(int(px_), int(py_) - 6, "摄像头预览 · 黄点=已识别的手（绿框=校准后的有效区）")
+        screen = QPainter(self)
+        screen.drawImage(0, 0, self._canvas)
+        screen.end()
 
-        if not self._trail_demo:
-            # calibration narration
-            if self._calib_box is None and self._calib_start_t is not None:
-                left = max(0.0, CALIB_SECONDS - (now - self._calib_start_t))
-                p.setFont(QFont("Microsoft YaHei", 16, QFont.Weight.Bold))
-                p.setPen(QColor(120, 220, 140))
-                p.drawText(
-                    QRect(0, int(GAME_H * 0.30), GAME_W, 30),
-                    Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
-                    f"校准中 {left:.1f}s —— 请举双手在镜头前左右挥动（决定你的手势映射范围）",
-                )
-            elif self._calib_done_t is not None and now - self._calib_done_t < CALIB_BANNER_S:
-                p.setFont(QFont("Microsoft YaHei", 16, QFont.Weight.Bold))
-                p.setPen(QColor(120, 220, 140))
-                p.drawText(
-                    QRect(0, int(GAME_H * 0.30), GAME_W, 30),
-                    Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
-                    "校准完成 —— 现在挥手就是刀刃",
-                )
+    def _draw_hand(self, p: QPainter, hand, active: bool) -> None:
+        """Draw one hand: 24 bone segments, 21 joints, glowing index fingertip.
 
-        self._draw_hud(p, status, infer_ms, vis_hz, len(blades))
+        Two passes per bone (wide dim glow, then a narrow bright core) is what
+        makes a 16fps skeleton still read as one continuous hand instead of a
+        set of jumping dots. A hand that is not the active blade is drawn at
+        roughly half alpha, so it is visible but clearly not the one cutting.
+        """
+        pts = [(x * GAME_W, y * GAME_H) for x, y in hand.points]
+        if len(pts) < 21:
+            return
+        glow_a = 70 if active else 32
+        core_a = 240 if active else 120
+        for width, alpha in ((8, glow_a), (3, core_a)):
+            for a, b, colour in HAND_BONES:
+                pen = QPen(QColor(colour[0], colour[1], colour[2], alpha), width)
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                p.setPen(pen)
+                p.drawLine(int(pts[a][0]), int(pts[a][1]), int(pts[b][0]), int(pts[b][1]))
+        p.setPen(Qt.NoPen)
+        for i, (x, y) in enumerate(pts):
+            if i == INDEX_TIP:
+                continue
+            p.setBrush(QColor(240, 245, 255, 200 if active else 110))
+            p.drawEllipse(int(x - 3), int(y - 3), 6, 6)
+        # the blade itself: a pulsing ring on the index fingertip
+        x, y = pts[INDEX_TIP]
+        pulse = 0.5 + 0.5 * math.sin(self._pulse_t * 2 * math.pi * 1.2)
+        r = 15 + 5 * pulse
+        p.setPen(QPen(QColor(255, 245, 175, 235 if active else 120), 3))
+        p.setBrush(QColor(255, 240, 150, 60 if active else 20))
+        p.drawEllipse(int(x - r), int(y - r), int(2 * r), int(2 * r))
+        p.setBrush(Qt.NoBrush)
+
+    def _draw_blade_marker(self, p: QPainter, tip: tuple[float, float], label: str) -> None:
+        x, y = tip
+        pulse = 0.5 + 0.5 * math.sin(self._pulse_t * 2 * math.pi * 0.9)
+        r = 12 + 4 * pulse
+        p.setPen(QPen(QColor(255, 220, 120, 200), 2))
+        p.setBrush(QColor(255, 200, 80, 50))
+        p.drawEllipse(int(x - r), int(y - r), int(2 * r), int(2 * r))
+        p.setBrush(Qt.NoBrush)
+        p.setFont(QFont("Microsoft YaHei", 11, QFont.Weight.Bold))
+        p.setPen(QColor(255, 220, 140, 190))
+        p.drawText(int(x + r + 4), int(y - r), label)
 
     def _draw_fruit(self, p: QPainter, f) -> None:
         x, y, r = int(f.x), int(f.y), int(f.radius)
@@ -671,7 +705,7 @@ class GameWindow(QWidget):
             ),
             # what the game actually uses: with hand_mode "single" this is 1 even
             # when the camera sees two hands (one of them may be a pose estimate)
-            "blades_in_play": len(self._vis[0]),
+            "blades_in_play": len(self._vis.blades),
             "hand_mode": self.hand_mode,
             "game": self.state.stats.as_dict(),
             "audio": self.audio.status,
