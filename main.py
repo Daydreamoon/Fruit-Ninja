@@ -14,23 +14,26 @@ import os
 import sys
 
 
+def _last_value(args: list[str], flag: str) -> str | None:
+    """命令行里同一参数出现多次时以最后一次为准（run.bat 会先塞一个默认值）。"""
+    for i in range(len(args) - 1, -1, -1):
+        if args[i] == flag and i + 1 < len(args):
+            return args[i + 1]
+    return None
+
+
 def _camera_index(args: list[str]) -> int:
-    if "--camera" in args:
-        i = args.index("--camera")
-        if i + 1 < len(args):
-            try:
-                return int(args[i + 1])
-            except ValueError:
-                pass
+    raw = _last_value(args, "--camera")
+    if raw is not None:
+        try:
+            return int(raw)
+        except ValueError:
+            pass
     return 0
 
 
 def _value(args: list[str], flag: str) -> str | None:
-    if flag in args:
-        i = args.index(flag)
-        if i + 1 < len(args):
-            return args[i + 1]
-    return None
+    return _last_value(args, flag)
 
 
 # interpreter check -----------------------------------------------------------
