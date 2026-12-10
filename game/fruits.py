@@ -12,25 +12,38 @@ import math
 import random
 
 GAME_W, GAME_H = 1280, 720  # duplicated from window to keep this module standalone
-GRAVITY = 1800.0  # px/s^2 — tuned so 1500 px/s launches peak near mid-screen
+GRAVITY = 1650.0  # px/s^2 — slow enough that a 1150 px/s launch hangs at eye level
 MISS_PENALTY = 2  # missed fruit subtracts 2x its value (plan)
+
+# Global launch-speed multiplier (--speed). The v1 table below already runs
+# slower than the plan's numbers: on the real camera a fruit that crosses the
+# screen in 0.6 s is unplayable when input sampling is 16-60 ms behind.
+SPEED_SCALE = 1.0
+
+
+def set_speed_scale(scale: float) -> None:
+    """Game-wide launch-speed multiplier (`--speed 0.8` = 20% slower)."""
+    global SPEED_SCALE
+    SPEED_SCALE = max(0.3, min(2.5, float(scale)))
+
 
 # name, radius, value, launch speed px/s, core color, rim color
 FRUIT_TABLE = [
-    ("orange", 34, 2, 1500, (255, 150, 50), (255, 200, 80)),
-    ("kiwi", 30, 2, 1500, (130, 180, 70), (180, 220, 110)),
-    ("pineapple", 42, 3, 1000, (235, 200, 70), (205, 155, 45)),
-    ("watermelon", 50, 4, 1000, (70, 165, 70), (200, 70, 70)),
+    ("orange", 34, 2, 1150, (255, 150, 50), (255, 200, 80)),
+    ("kiwi", 30, 2, 1150, (130, 180, 70), (180, 220, 110)),
+    ("pineapple", 42, 3, 800, (235, 200, 70), (205, 155, 45)),
+    ("watermelon", 50, 4, 800, (70, 165, 70), (200, 70, 70)),
 ]
-BOMB_TABLE = ("bomb", 36, 0, 875, (45, 45, 52), (220, 60, 40))
+BOMB_TABLE = ("bomb", 36, 0, 700, (45, 45, 52), (220, 60, 40))
 BOMB_FROM_ROUND = 3
 BOMB_CHANCE = 1 / 8  # per spawned object once bombs are allowed
 
-# --- M4 difficulty ramp (M5 tuning) -------------------------------------
+# --- M4 difficulty ramp (M5 tuning, softened after player feedback) ------
 # Each round is a little faster and, once bombs are legal, a little meaner.
-# Kept mild: at round 8 launches are +42% and bombs +5 points of probability.
-ROUND_SPEED_STEP = 0.06
-ROUND_SPEED_CAP = 1.6
+# 0.045/round with a 1.35 cap: still ~1.3x by round 8, but the step no longer
+# outruns the player's reaction time.
+ROUND_SPEED_STEP = 0.045
+ROUND_SPEED_CAP = 1.35
 ROUND_BOMB_STEP = 0.01
 ROUND_BOMB_CAP = 0.22
 
@@ -165,7 +178,7 @@ def spawn_object(round_no: int):
     y = GAME_H + radius + 6
     # aim up with lateral spread; faster objects fly straighter (less spread)
     angle = math.radians(random.uniform(78, 102))
-    speed = speed * random.uniform(1.0, 1.5) * _round_scale(round_no)
+    speed = speed * random.uniform(1.0, 1.5) * _round_scale(round_no) * SPEED_SCALE
     vx = speed * math.cos(angle) * random.choice((-1, 1))
     vy = -speed * math.sin(angle)
     return Fruit(name, x, y, vx, vy, radius, value, core, rim, bomb)

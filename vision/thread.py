@@ -53,6 +53,7 @@ TELEPORT_BLOCK_S = 1.5  # ...and is not re-acquired until this long after the dr
 _DEBUG_HANDS = os.environ.get("AIRFRUIT_DEBUG_HANDS", "").lower() in ("1", "true", "yes", "on")
 CAMERA_W, CAMERA_H = 1280, 720
 FIRST_FRAME_TIMEOUT_S = 1.5  # give a backend this long to deliver its first frame
+DUP_FRAME_DIFF = 0.5  # 1/8-sampled mean |AB diff| below this = the same frame again
 
 
 class VisionThread(QThread):
@@ -331,6 +332,7 @@ class VisionThread(QThread):
         frame_i = 0
         synth = np.zeros((CAMERA_H, CAMERA_W, 3), dtype=np.uint8)
         infer_ms = 0.0
+        prev_small: np.ndarray | None = None
 
         while not self._stop.is_set():
             t0 = time.perf_counter()
@@ -348,6 +350,19 @@ class VisionThread(QThread):
                     self.shared.publish_status("camera_read_failed")
                     break
                 frame_bgr = cv2.flip(frame_bgr, 1)  # mirror: player view
+                # The MSMF reader hands back the newest frame *immediately* when
+                # the previous one was still queued, so this camera (16.6 fps in
+                # a dim room) reaches the model ~30x/s with every other frame
+                # identical. Publishing those duplicates would report a fake
+                # 30 Hz, and BladeTrail's two-sample velocity would alternate
+                # between 0 and 2x -- the reticle visibly stutters. Recognise
+                # the repeat and wait for the next genuinely new frame.
+                small = frame_bgr[::8, ::8]
+                if prev_small is not None:
+                    if float(np.abs(small.astype(np.int16) - prev_small).mean()) < DUP_FRAME_DIFF:
+                        frame_i += 1
+                        continue
+                prev_small = small.astype(np.int16)
 
             try:
                 rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)

@@ -497,21 +497,22 @@ class GameWindow(QWidget):
                 "自动演示模式：刀刃由脚本驱动，与你的手无关（不加 --selftest 就是真机模式）",
             )
 
-        # where the blade currently is: the published hand points in live mode,
-        # the extrapolated trail tip in demo mode (synthetic vision has no hands)
-        if blades:
-            cursors = [
-                (b.side, *[v * s for v, s in zip(self._map_blade(b), (GAME_W, GAME_H))])
-                for b in blades
-            ]
-        elif self._trail_demo:
-            cursors = [
-                (side, *t.tip(now))
-                for side, t in self._trails.items()
-                if t.stats()["points"] > 0
-            ]
-        else:
-            cursors = []
+        # Where the blade currently is. Trails carry the latency-compensated
+        # tip (game/trail.py: PREDICT_LEAD), so the reticle sits at the hand's
+        # *current* position instead of one exposure + one inference behind it.
+        cursors: list[tuple[str, float, float]] = []
+        for side, t in self._trails.items():
+            if t.stats()["points"] > 0 and t.fresh(now):
+                tip = t.tip(now)
+                if tip is not None:
+                    cursors.append((side, tip[0], tip[1]))
+        if not self._trail_demo:
+            # a hand can be published on the very tick its trail is still empty
+            for b in blades:
+                tr = self._trails.get(b.side)
+                if tr is None or not tr.fresh(now):
+                    mx, my = self._map_blade(b)
+                    cursors.append((b.side, mx * GAME_W, my * GAME_H))
 
         for side, x, y in cursors:
             # big pulsing reticle: at 60fps a 24px circle reads as "a dot you

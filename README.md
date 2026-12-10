@@ -43,6 +43,7 @@ uv pip install -r requirements.txt --python D:\FruitNinjaEnv\Scripts\python.exe 
 
 run.bat                                                 # 真机：摄像头 + 挥手
 run.bat --mute                                          # 静音
+run.bat --speed 0.8                                      # 水果再慢 20%（1.2 = 更快）
 run.bat --selftest 20                                   # 离屏回归自测（合成视觉，退出码 0=PASS）
 run.bat --selftest 20 --camera-live --camera 0 --visible   # 真机链路自测（需人在镜头前挥手才有刀光）
 run.bat --selftest 25 --visible --record demo/airfruit-demo.mp4
@@ -81,6 +82,18 @@ D:\FruitNinjaEnv\Scripts\python vision\probes.py --camera   # 摄像头/后端�
 当前模式常驻显示在 HUD 第三行。想看判定细节，运行前设 `AIRFRUIT_DEBUG_HANDS=1`，视觉线程会把每只手为什么算/不算刀、移动速度打出来。
 
 规则本身有离线测试，不需要摄像头：`D:\FruitNinjaEnv\Scripts\python tests\test_hand_rules.py`（掌心取点、静止手被丢弃、放下的手被忽略、乱飘的手被保持后再丢弃、单手/双手模式与粘性）。
+
+## 为什么感觉有延迟（以及已经做了什么）
+
+这台外接摄像头在房间灯光下**自动曝光会拉到约 60ms，于是实际只有 16.6 个新帧/秒**（HUD 那一行的 `Hz` 就是真实采样率；换成 1280×720 / 640×480 / 任何后端都一样，手动把曝光压到 30ms 能到 29fps 但画面几乎全黑）。加上推理 10ms 和渲染取帧 17ms，从抬手到画面反应大约 **90~100ms**。
+
+代码里已经做的补偿：
+
+1. **预测刀尖**：刀光和准星画在"按最后两个采样的速度外推 60ms"的位置，而不是画在 60ms 之前的旧位置上（`game/trail.py` 的 `PREDICT_LEAD`）。
+2. **丢弃重复帧**：MSMF 会把同一帧再交一次，以前被当成新采样发布（HUD 假的 30Hz、速度估计在 0 和 2 倍之间跳，准星一顿一顿）。现在重复帧直接跳过。
+3. **水果变慢**：初速 1500 → 1150 px/s、重力 1800 → 1650、每回合加速 6% → 4.5%（M7）。想再慢一点用 `--speed 0.8`。
+
+想真正降低延迟，最有效的是换一台 1080p60 的摄像头，或者在更亮的环境下用（见 `docs/M7-延迟与难度调优.md`）。
 
 
 ## 里程碑自测

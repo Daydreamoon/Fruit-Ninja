@@ -1,6 +1,7 @@
 """AirFruit entry point.
 
-Interactive:      python main.py [--camera N] [--mute] [--record out.mp4]
+Interactive:      python main.py [--camera N] [--mute] [--record out.mp4] [--speed F]
+                  --speed scales launch speed: 0.8 = 20% slower fruits.
 Self-test:        python main.py --selftest [seconds] [--visible] [--record out.mp4]
                   offscreen render + SYNTHETIC vision input; exits 0 when
                   render fps >= 55 and vision sample rate >= 20 Hz.
@@ -99,6 +100,18 @@ def main() -> int:
 
     from game.window import GameWindow
 
+    # --speed scales every launch speed: <1 easier, >1 harder
+    speed_scale = 1.0
+    raw_speed = _value(args, "--speed")
+    if raw_speed is not None:
+        try:
+            speed_scale = float(raw_speed)
+        except ValueError:
+            print(f"[AirFruit] --speed 需要一个数字，收到 {raw_speed!r}，改用 1.0")
+    from game import fruits as _fruits
+
+    _fruits.set_speed_scale(speed_scale)
+
     app = QApplication(sys.argv)
     # selftest defaults to synthetic vision (no camera needed, regression mode);
     # --camera-live keeps the timed run but feeds it the real camera instead.
@@ -157,14 +170,17 @@ def main() -> int:
             if live_camera:
                 # nobody guarantees hands in frame during a timed run, so the
                 # live gate checks the pipeline (camera -> pose -> publish),
-                # not the player's hand gestures.
+                # not the player's hand gestures. 12 Hz, not 30: a dim room
+                # makes this camera expose for ~60 ms and it then truly
+                # delivers only ~16.6 fresh frames/s (measured; duplicates are
+                # now dropped instead of counted).
                 ok = (
                     s["avg_paint_fps"] >= 55.0
-                    and vis_hz >= 20
+                    and vis_hz >= 12
                     and status == "ok"
                     and g["spawned"] >= spawn_needed
                 )
-                criteria = f"render>=55fps, vision>=20Hz status=ok, spawn>={spawn_needed} (live camera)"
+                criteria = f"render>=55fps, vision>=12Hz status=ok, spawn>={spawn_needed} (live camera)"
             else:
                 ok = (
                     s["avg_paint_fps"] >= 55.0

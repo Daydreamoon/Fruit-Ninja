@@ -19,6 +19,17 @@ from PySide6.QtGui import QColor, QPainter, QPen
 TRAIL_LIFETIME = 0.25  # s — matches the reference project's KNIFE_TRAIL_LIFETIME
 MAX_POINTS = 48  # hard cap; 0.25 s @30 Hz ≈ 8, cap is pure safety
 
+# --- latency compensation -------------------------------------------------
+# A published sample is already old when the renderer sees it: the frame was
+# captured one exposure ago (60 ms in a dim room, where the external camera
+# drops to ~16.7 fps), spent ~10 ms in the landmark model, then waited for the
+# next render tick. Instead of showing the hand where it *was*, the tip is
+# pushed forward by that measured lag, so the reticle and the blade sit where
+# the hand is now. Over-guessing is worse than under-guessing, hence the caps.
+PREDICT_LEAD = 0.06  # s, typical capture→publish lag of the vision thread
+PREDICT_MAX_AHEAD = 0.28  # s, never extrapolate further than this
+PREDICT_MAX_SPEED = 6000.0  # px/s, rejects landmark teleport pairs
+
 
 class BladeTrail:
     """One hand's trail: pushed samples + an extrapolated virtual tip."""
@@ -44,22 +55,38 @@ class BladeTrail:
     # ---- rendering (game rate ~60 fps) ----
 
     def tip(self, now: float) -> tuple[float, float] | None:
-        """Extrapolated blade position at render time `now`.
+        """Blade position the player means *now*, not where the sample says.
 
-        Linear velocity from the last two samples, capped at 1.5 sample
-        periods (no runaway when the hand stops between samples).
+        Linear velocity from the last two samples, pushed ahead by the sample
+        age plus PREDICT_LEAD, capped so a stopped hand never drifts away.
         """
         if self._last is None:
             return None
         lx, ly, lt = self._last
-        if self._prev is None:
+        vx, vy = self._velocity()
+        if vx == 0.0 and vy == 0.0:
             return lx, ly
-        px, py, pt = self._prev
-        dt_sample = max(lt - pt, 1e-6)
-        vx = (lx - px) / dt_sample
-        vy = (ly - py) / dt_sample
-        ahead = min(max(now - lt, 0.0), 1.5 * dt_sample)
+        ahead = min(max(now - lt, 0.0) + PREDICT_LEAD, PREDICT_MAX_AHEAD)
         return lx + vx * ahead, ly + vy * ahead
+
+    def _velocity(self) -> tuple[float, float]:
+        if self._last is None or self._prev is None:
+            return 0.0, 0.0
+        lx, ly, lt = self._last
+        px, py, pt = self._prev
+        dt = lt - pt
+        if dt <= 1e-6:
+            return 0.0, 0.0
+        vx, vy = (lx - px) / dt, (ly - py) / dt
+        speed = math.hypot(vx, vy)
+        if speed > PREDICT_MAX_SPEED:
+            k = PREDICT_MAX_SPEED / speed
+            vx, vy = vx * k, vy * k
+        return vx, vy
+
+    def fresh(self, now: float, max_age: float = 0.45) -> bool:
+        """True when the newest sample is recent enough to still show a cursor."""
+        return self._last is not None and (now - self._last[2]) <= max_age
 
     def draw(self, p: QPainter, now: float) -> None:
         self._prune(now)
