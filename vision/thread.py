@@ -369,7 +369,7 @@ class VisionThread(QThread):
                     prev_small is not None
                     and float(np.abs(small - prev_small).mean()) < DUP_FRAME_DIFF
                 )
-                if gap < MIN_ACCEPT_GAP or identical:
+                if gap < MIN_ACCEPT_GAP or (identical and gap < 0.045):
                     frame_i += 1
                     continue
                 last_accept_t = t_read
