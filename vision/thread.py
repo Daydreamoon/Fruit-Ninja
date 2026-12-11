@@ -129,7 +129,7 @@ class VisionThread(QThread):
                 base_options=self._base_options(HAND_MODEL),
                 running_mode=vision.RunningMode.VIDEO,
                 num_hands=2,
-                min_hand_detection_confidence=0.4,
+                min_hand_detection_confidence=0.55,
                 min_hand_presence_confidence=0.5,
                 min_tracking_confidence=0.5,
             )
@@ -144,6 +144,43 @@ class VisionThread(QThread):
         return hand, seg
 
     # ---- per-frame extraction ----
+
+    # Finger chains, Hand Landmarker order: (MCP, PIP, DIP, TIP).
+    FINGER_CHAINS = (
+        (1, 2, 3, 4),
+        (5, 6, 7, 8),
+        (9, 10, 11, 12),
+        (13, 14, 15, 16),
+        (17, 18, 19, 20),
+    )
+    PALM_MIN = 0.02  # wrist -> middle MCP, in frame-normalised units
+    TIP_RATIO = (0.55, 3.0)  # |wrist -> tip| / palm, for every finger
+
+    @classmethod
+    def _plausible(cls, points) -> bool:
+        """Reject hand-shaped garbage fitted onto a face or a sleeve.
+
+        With 21 free points the landmarker will happily "find" a hand on a
+        face when nobody is holding one up, and the skeleton then spans half
+        the screen. Real hands obey two cheap invariants that junk does not:
+        the palm has a sane length, and every knuckle sits further from the
+        wrist than the joint before it (a fully curled finger may fold back,
+        so only MCP -> PIP is required to extend, and the fingertip has to
+        stay within a wide multiple of the palm).
+        """
+        wx, wy = points[0]
+        palm = math.dist((wx, wy), points[9])
+        if palm < cls.PALM_MIN:
+            return False
+        for chain in cls.FINGER_CHAINS:
+            mcp = math.dist((wx, wy), points[chain[0]])
+            pip = math.dist((wx, wy), points[chain[1]])
+            tip = math.dist((wx, wy), points[chain[3]])
+            if not mcp < pip:  # knuckle order broken: not a hand
+                return False
+            if not cls.TIP_RATIO[0] <= tip / palm <= cls.TIP_RATIO[1]:
+                return False
+        return True
 
     def _hands_from(self, result) -> tuple[list[HandFrame], list[BladePoint]]:
         """Turn a HandLandmarker result into hands + one blade per index tip."""
@@ -160,6 +197,10 @@ class VisionThread(QThread):
                 # player's own hand
                 side = "left" if cat.category_name == "Left" else "right"
             points = tuple((float(p.x), float(p.y)) for p in lms)
+            if not self._plausible(points):
+                if _DEBUG_HANDS:
+                    print(f"[hands] {side}: rejected (not hand-shaped)", file=sys.stderr, flush=True)
+                continue
             hands.append(HandFrame(side=side, score=score, points=points))
             tip = points[INDEX_TIP]
             prev = self._tips.get(side)

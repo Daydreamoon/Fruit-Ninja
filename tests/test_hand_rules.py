@@ -41,13 +41,26 @@ def _landmark(x: float, y: float):
 
 
 def _hand(x0: float, y0: float):
-    """21 landmarks laid out as a small hand; index tip is at (x0+0.02, y0)."""
-    pts = [_landmark(x0, y0)]  # 0 wrist
-    for finger in range(5):
-        for joint in range(1, 5):
-            pts.append(_landmark(x0 + 0.01 * joint, y0 - 0.03 * finger))
-    pts[INDEX_TIP] = _landmark(x0 + 0.02, y0)
-    return pts
+    """21 landmarks laid out as a small but physically plausible hand.
+
+    Wrist at (x0, y0); every chain reaches further from the wrist than the
+    previous joint, which is what VisionThread._plausible() checks (it exists
+    to reject the landmarker fitting a "hand" onto a face).
+    """
+    palm = 0.07  # wrist -> middle MCP
+    knuckles = (-0.030, -0.015, 0.0, 0.015, 0.028)  # thumb .. pinky
+    reach = (
+        (0.55, 0.85, 1.05, 1.25),  # thumb is short
+        (1.00, 1.35, 1.62, 1.90),
+        (1.00, 1.35, 1.62, 1.90),
+        (1.00, 1.35, 1.62, 1.90),
+        (1.00, 1.35, 1.62, 1.90),
+    )
+    pts = [(x0, y0)]
+    for finger, dx in enumerate(knuckles):
+        for r in reach[finger]:
+            pts.append((x0 + dx * r, y0 - palm * r))
+    return [_landmark(x, y) for x, y in pts]
 
 
 def _hand_result(*hands, labels=("Right", "Left")):
@@ -165,6 +178,45 @@ def test_trail_lifetime_and_collision() -> None:
     # out-of-order pushes are rejected instead of reordering the trail
     trail.push(50, 50, 0.5)
     assert trail.stats()["points"] == 2
+
+
+def _synthetic_hand(top: float = 0.40, wrist_y: float = 0.80) -> tuple:
+    """21 points in Hand Landmarker order: wrist, then 5 chains of 4 joints.
+
+    Only the geometry matters here: knuckles further from the wrist than the
+    palm, fingertips further again (and within a few palm lengths).
+    """
+    palm = wrist_y - 0.72  # 0.08
+    pts: list[tuple[float, float]] = [(0.50, wrist_y)]
+    for finger in range(5):
+        x = 0.46 + 0.02 * finger
+        pts.append((x, wrist_y - 1.0 * palm))  # MCP
+        pts.append((x, wrist_y - 1.4 * palm))  # PIP
+        pts.append((x, wrist_y - 1.7 * palm))  # DIP
+        pts.append((x, wrist_y - 2.0 * palm - (0.02 if finger == 2 else 0.0)))  # TIP
+    return tuple(pts)
+
+
+def test_plausible_hand_is_accepted_and_garbage_is_rejected():
+    good = _synthetic_hand()
+    assert VisionThread._plausible(good), "a hand-shaped set must pass"
+
+    # knuckle order broken: PIP closer to the wrist than MCP
+    broken = list(good)
+    broken[2] = (broken[2][0], good[0][1] - 0.5 * (good[0][1] - good[9][1]))
+    assert not VisionThread._plausible(tuple(broken)), "inverted knuckle must be rejected"
+
+    # fingertips kilometres away (the classic face-lock: a skeleton spanning
+    # half the screen) -> ratio far outside the allowed band
+    far = list(good)
+    for chain in VisionThread.FINGER_CHAINS:
+        x, y = far[chain[3]]
+        far[chain[3]] = (x, y - 0.6)
+    assert not VisionThread._plausible(tuple(far)), "over-long fingers must be rejected"
+
+    # a degenerate point cloud (everything on one spot) has no palm at all
+    dot = tuple((0.5, 0.5) for _ in range(21))
+    assert not VisionThread._plausible(dot), "a dot has no palm"
 
 
 def main() -> int:
